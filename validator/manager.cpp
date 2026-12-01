@@ -597,6 +597,7 @@ td::actor::Task<> ValidatorManagerImpl::add_cached_block_data(BlockIdExt block_i
   }
   VLOG(validator, DEBUG) << "Add cached block data " << block_id;
   cached_block_data_.put(block_id, data.clone());
+  td::BufferSlice event_data = data.clone();
   if (!block_id.is_masterchain()) {
     {
       auto it = wait_block_data_.find(block_id);
@@ -635,9 +636,8 @@ td::actor::Task<> ValidatorManagerImpl::add_cached_block_data(BlockIdExt block_i
     }
     if (!db_event_publisher_.empty() && is_valid_nonfinal_group(block_id.shard_full(), cc_seqno)) {
       VLOG(validator, DEBUG) << "DB Event: blockCandidateReceived " << block_id;
-      td::actor::ask(db_event_publisher_, &DbEventPublisher::publish,
-                     create_tl_object<ton_api::db_event_blockCandidateReceived>(create_tl_block_id(block_id)))
-          .detach();
+      td::actor::send_closure(db_event_publisher_, &DbEventPublisher::publish_candidate, block_id,
+                              std::move(event_data));
     }
   }
   co_return {};
@@ -1525,6 +1525,10 @@ void ValidatorManagerImpl::written_handle(BlockHandle handle, td::Promise<td::Un
 
 void ValidatorManagerImpl::new_block_cont(BlockHandle handle, td::Ref<ShardState> state,
                                           td::Promise<td::Unit> promise) {
+  if (!account_event_publisher_.empty()) {
+    td::actor::send_closure(account_event_publisher_, &AccountEventPublisher::publish_applied, handle->id(),
+                            state);
+  }
   if (state->get_shard().is_masterchain() && handle->id().id.seqno > last_masterchain_seqno_) {
     if (handle->id().id.seqno == last_masterchain_seqno_ + 1) {
       VLOG(validator, DEBUG) << "new block " << handle->id().id << " is the next masterchain block";
@@ -2007,7 +2011,12 @@ void ValidatorManagerImpl::start_up() {
   validator_manager_init(opts_, actor_id(this), db_.get(), std::move(P));
 
   if (!opts_->get_db_event_fifo_path().empty()) {
-    db_event_publisher_ = td::actor::create_actor<DbEventPublisher>("db-events", opts_->get_db_event_fifo_path());
+    db_event_publisher_ = td::actor::create_actor<DbEventPublisher>(
+        "db-events", opts_->get_db_event_fifo_path(), opts_->get_db_event_fifo_with_data(), actor_id(this));
+  }
+  if (!opts_->get_account_event_fifo_path().empty()) {
+    account_event_publisher_ = td::actor::create_actor<AccountEventPublisher>(
+        "account-events", opts_->get_account_event_fifo_path(), actor_id(this));
   }
 
   check_waiters_at_ = td::Timestamp::in(1.0);

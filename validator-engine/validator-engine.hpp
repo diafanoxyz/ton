@@ -277,6 +277,8 @@ class ValidatorEngine : public td::actor::Actor {
   bool shard_block_retainer_adnl_id_fullnode_ = false;
   bool parallel_validation_ = false;
   std::string db_event_fifo_path_;
+  bool db_event_fifo_with_data_ = false;
+  std::string account_event_fifo_path_;
   ton::validator::fullnode::FullNodeOptions full_node_options_ = {.config_ = {},
                                                                   .public_broadcast_speed_multiplier_ = 3.33,
                                                                   .private_broadcast_speed_multiplier_ = 3.33,
@@ -418,6 +420,12 @@ class ValidatorEngine : public td::actor::Actor {
   }
   void set_db_event_fifo_path(std::string value) {
     db_event_fifo_path_ = std::move(value);
+  }
+  void set_db_event_fifo_with_data(bool value) {
+    db_event_fifo_with_data_ = value;
+  }
+  void set_account_event_fifo_path(std::string value) {
+    account_event_fifo_path_ = std::move(value);
   }
   void set_initial_sync_delay(double value) {
     full_node_options_.initial_sync_delay_ = value;
