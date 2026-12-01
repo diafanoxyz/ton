@@ -1,0 +1,70 @@
+/*
+    This file is part of TON Blockchain Library.
+
+    TON Blockchain Library is free software: you can redistribute it and/or modify
+    it under the terms of the GNU Lesser General Public License as published by
+    the Free Software Foundation, either version 2 of the License, or
+    (at your option) any later version.
+
+    TON Blockchain Library is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU Lesser General Public License for more details.
+
+    You should have received a copy of the GNU Lesser General Public License
+    along with TON Blockchain Library.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#pragma once
+#include <deque>
+#include <string>
+#include <vector>
+
+#include "td/actor/actor.h"
+#include "validator.h"
+
+#include "fifo-frame-writer.hpp"
+
+namespace ton::validator {
+
+// Publishes account events to a FIFO (--account-event-fifo).
+//
+// For every applied block, one db.accountEvent.accountState per account the block touched: the account's
+// state after the block and its transactions in the block. Applied blocks are final, so commitment is
+// always applied (3) for now. Events are framed like the DB events FIFO with data (FifoFrameWriter).
+// Blocks leave in the order they were applied, and the accounts of one block in address order.
+//
+// The block bytes are loaded from the DB and decoded in this actor, never in the validator manager.
+// The node is never blocked: whole events are dropped when a queue is full or there is no reader.
+class AccountEventPublisher : public td::actor::Actor {
+ public:
+  AccountEventPublisher(std::string fifo_path, td::actor::ActorId<ValidatorManagerInterface> manager);
+  void start_up() override;
+  void tear_down() override;
+  void alarm() override;
+
+  // `state` is the shard state right after block `block_id`.
+  void publish_applied(BlockIdExt block_id, td::Ref<ShardState> state);
+
+ private:
+  td::actor::ActorId<ValidatorManagerInterface> manager_;
+  FifoFrameWriter writer_;
+
+  // Blocks wait in pending_ until their bytes are loaded and decoded, then their events move in order to
+  // writer_.
+  struct PendingBlock {
+    td::uint64 seq;
+    BlockIdExt block_id;
+    td::Ref<ShardState> state;
+    bool ready;
+    std::vector<td::BufferSlice> events;
+  };
+  std::deque<PendingBlock> pending_;
+  td::uint64 next_seq_ = 0;
+
+  void got_block_data(td::uint64 seq, td::Result<td::Ref<BlockData>> result);
+  void flush_pending();
+  void write_output();
+};
+
+}  // namespace ton::validator

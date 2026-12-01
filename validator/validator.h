@@ -198,6 +198,8 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual bool check_collator_node_whitelist(adnl::AdnlNodeIdShort id) const = 0;
   virtual td::Ref<ShardBlockVerifierConfig> get_shard_block_verifier_config() const = 0;
   virtual std::string get_db_event_fifo_path() const = 0;
+  virtual bool get_db_event_fifo_with_data() const = 0;
+  virtual std::string get_account_event_fifo_path() const = 0;
   virtual NewConsensusConfig::NoncriticalParams get_noncritical_params(
       ShardIdFull shard, td::uint32 cc_seqno, const NewConsensusConfig::NoncriticalParams& config) const = 0;
   virtual td::Ref<ExtMessagePoolOptions> get_ext_message_pool_options() const = 0;
@@ -238,6 +240,8 @@ struct ValidatorManagerOptions : public td::CntObject {
   virtual void set_shard_block_verifier_config(td::Ref<ShardBlockVerifierConfig> config) = 0;
   virtual void set_parallel_validation(bool value) = 0;
   virtual void set_db_event_fifo_path(std::string value) = 0;
+  virtual void set_db_event_fifo_with_data(bool value) = 0;
+  virtual void set_account_event_fifo_path(std::string value) = 0;
   virtual void set_noncritical_params_overrides(std::vector<NoncriticalParamsOverride> value) = 0;
   virtual void set_ext_message_pool_options(td::Ref<ExtMessagePoolOptions> value) = 0;
 

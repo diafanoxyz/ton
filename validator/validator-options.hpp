@@ -167,6 +167,12 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   std::string get_db_event_fifo_path() const override {
     return db_event_fifo_path_;
   }
+  bool get_db_event_fifo_with_data() const override {
+    return db_event_fifo_with_data_;
+  }
+  std::string get_account_event_fifo_path() const override {
+    return account_event_fifo_path_;
+  }
   NewConsensusConfig::NoncriticalParams get_noncritical_params(
       ShardIdFull shard, td::uint32 cc_seqno, const NewConsensusConfig::NoncriticalParams& config) const override {
     for (auto& o : noncritical_params_overrides_) {
@@ -295,6 +301,12 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   void set_db_event_fifo_path(std::string value) override {
     db_event_fifo_path_ = std::move(value);
   }
+  void set_db_event_fifo_with_data(bool value) override {
+    db_event_fifo_with_data_ = value;
+  }
+  void set_account_event_fifo_path(std::string value) override {
+    account_event_fifo_path_ = std::move(value);
+  }
   void set_noncritical_params_overrides(std::vector<NoncriticalParamsOverride> value) override {
     noncritical_params_overrides_ = std::move(value);
   }
@@ -357,6 +369,8 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   td::Ref<ShardBlockVerifierConfig> shard_block_verifier_config_{true};
   bool parallel_validation = false;
   std::string db_event_fifo_path_;
+  bool db_event_fifo_with_data_ = false;
+  std::string account_event_fifo_path_;
   std::vector<NoncriticalParamsOverride> noncritical_params_overrides_;
   td::Ref<ExtMessagePoolOptions> ext_message_pool_options_{true};
 };

@@ -24,6 +24,7 @@
 #include <set>
 
 #include "common/refcnt.hpp"
+#include "db/account-event-publisher.hpp"
 #include "db/db-event-publisher.hpp"
 #include "impl/ext-message-pool.hpp"
 #include "interfaces/db.h"
@@ -835,6 +836,7 @@ class ValidatorManagerImpl : public ValidatorManager {
   void write_session_stats(const T &obj);
 
   td::actor::ActorOwn<DbEventPublisher> db_event_publisher_;
+  td::actor::ActorOwn<AccountEventPublisher> account_event_publisher_;
 
   struct NonfinalGroupInfo {
     BlockIdExt last_accepted, last_candidate;

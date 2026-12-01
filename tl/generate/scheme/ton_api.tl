@@ -544,6 +544,15 @@ db.files.package.value package_id:int key:Bool temp:Bool firstblocks:(vector db.
 db.event.blockApplied block_id:tonNode.blockIdExt = db.Event;
 db.event.blockSigned block_id:tonNode.blockIdExt = db.Event;
 db.event.blockCandidateReceived block_id:tonNode.blockIdExt = db.Event;
+db.event.blockAppliedData block_id:tonNode.blockIdExt data:bytes = db.Event;
+db.event.blockCandidateReceivedData block_id:tonNode.blockIdExt data:bytes = db.Event;
+
+// Account events FIFO (--account-event-fifo), one event per account touched by a block.
+// commitment: 1 = processed, 2 = confirmed, 3 = finalized.
+// state: BoC of the account's ShardAccount after the block; empty if the account is no longer in the state.
+// transactions: BoC of each of the account's transactions in the block, in lt order.
+db.accountEvent.accountState block_id:tonNode.blockIdExt commitment:int address:int256 state:bytes
+    transactions:(vector bytes) = db.AccountEvent;
 
 ---functions---
 

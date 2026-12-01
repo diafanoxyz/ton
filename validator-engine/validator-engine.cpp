@@ -1705,6 +1705,8 @@ td::Status ValidatorEngine::load_global_config() {
   validator_options_.write().set_hardforks(std::move(h));
   validator_options_.write().set_parallel_validation(parallel_validation_);
   validator_options_.write().set_db_event_fifo_path(db_event_fifo_path_);
+  validator_options_.write().set_db_event_fifo_with_data(db_event_fifo_with_data_);
+  validator_options_.write().set_account_event_fifo_path(account_event_fifo_path_);
 
   for (auto &id : config_.collator_node_whitelist) {
     validator_options_.write().set_collator_node_whitelisted_validator(id, true);
@@ -6292,6 +6294,20 @@ int main(int argc, char *argv[]) {
   p.add_option('\0', "db-event-fifo", "path to FIFO pipe for publishing DB events", [&](td::Slice s) {
     acts.push_back([&x, s = s.str()]() { td::actor::send_closure(x, &ValidatorEngine::set_db_event_fifo_path, s); });
   });
+  p.add_option('\0', "db-event-fifo-with-data",
+               "include block bytes in DB events and frame each event with a 4-byte little-endian length",
+               [&]() {
+                 acts.push_back(
+                     [&x]() { td::actor::send_closure(x, &ValidatorEngine::set_db_event_fifo_with_data, true); });
+               });
+  p.add_option('\0', "account-event-fifo",
+               "path to FIFO pipe for publishing the state and transactions of each account touched by an "
+               "applied block",
+               [&](td::Slice s) {
+                 acts.push_back([&x, s = s.str()]() {
+                   td::actor::send_closure(x, &ValidatorEngine::set_account_event_fifo_path, s);
+                 });
+               });
   p.add_checked_option('\0', "exporter-address", "address to bind for HTTP metrics exporter", [&](td::Slice arg) {
     td::BufferSlice buff{arg};
     td::IPAddress addr;
