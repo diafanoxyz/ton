@@ -17,6 +17,8 @@
 
 #include "account-event-publisher.hpp"
 
+#include <optional>
+
 #include "auto/tl/ton_api.h"
 #include "block/block-auto.h"
 #include "block/block-parse.h"
@@ -34,10 +36,14 @@ namespace {
 constexpr size_t kMaxPendingBlocks = 256;
 constexpr size_t kMaxOutputBytes = 64 << 20;
 // Values of db.accountEvent.accountState.commitment.
+constexpr td::int32 kCommitmentSigned = 2;
 constexpr td::int32 kCommitmentApplied = 3;
+// Signed blocks remembered to drop repeats.
+constexpr size_t kSignedSeenSize = 1024;
 
-// Builds one serialized db.accountEvent.accountState per account in the block's account_blocks.
-td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &block_id,
+// Builds one serialized db.accountEvent.accountState per account in the block's account_blocks. With a
+// null state_root the events carry no state.
+td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &block_id, td::int32 commitment,
                                                               td::Ref<vm::Cell> block_root,
                                                               td::Ref<vm::Cell> state_root) {
   block::gen::Block::Record block;
@@ -45,13 +51,16 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
   if (!(tlb::unpack_cell(std::move(block_root), block) && tlb::unpack_cell(block.extra, extra))) {
     return td::Status::Error("cannot unpack block extra");
   }
-  block::gen::ShardStateUnsplit::Record state;
-  if (!tlb::unpack_cell(std::move(state_root), state)) {
-    return td::Status::Error("cannot unpack shard state");
+  std::optional<vm::AugmentedDictionary> accounts;
+  if (state_root.not_null()) {
+    block::gen::ShardStateUnsplit::Record state;
+    if (!tlb::unpack_cell(std::move(state_root), state)) {
+      return td::Status::Error("cannot unpack shard state");
+    }
+    accounts.emplace(vm::load_cell_slice_ref(state.accounts), 256, block::tlb::aug_ShardAccounts);
   }
   vm::AugmentedDictionary account_blocks{vm::load_cell_slice_ref(extra.account_blocks), 256,
                                          block::tlb::aug_ShardAccountBlocks};
-  vm::AugmentedDictionary accounts{vm::load_cell_slice_ref(state.accounts), 256, block::tlb::aug_ShardAccounts};
 
   std::vector<td::BufferSlice> events;
   td::Status error;
@@ -87,7 +96,7 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
 
     // ShardAccount is stored inline in the accounts dictionary; it becomes the root cell of the state BoC.
     td::BufferSlice state_boc;
-    auto shard_account = accounts.lookup(address.bits(), 256);
+    auto shard_account = accounts ? accounts->lookup(address.bits(), 256) : td::Ref<vm::CellSlice>{};
     if (shard_account.not_null()) {
       vm::CellBuilder builder;
       if (!builder.append_cellslice_bool(shard_account)) {
@@ -103,7 +112,7 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
     }
 
     auto event = create_tl_object<ton_api::db_accountEvent_accountState>(
-        create_tl_block_id(block_id), kCommitmentApplied, address, std::move(state_boc), std::move(transactions));
+        create_tl_block_id(block_id), commitment, address, std::move(state_boc), std::move(transactions));
     events.push_back(serialize_tl_object(event, true));
     return true;
   };
@@ -116,11 +125,11 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
   return std::move(events);
 }
 
-td::Result<std::vector<td::BufferSlice>> build_account_events_try(const BlockIdExt &block_id,
+td::Result<std::vector<td::BufferSlice>> build_account_events_try(const BlockIdExt &block_id, td::int32 commitment,
                                                                   td::Ref<vm::Cell> block_root,
                                                                   td::Ref<vm::Cell> state_root) {
   try {
-    return build_account_events(block_id, std::move(block_root), std::move(state_root));
+    return build_account_events(block_id, commitment, std::move(block_root), std::move(state_root));
   } catch (vm::VmError &err) {
     return td::Status::Error(PSLICE() << "error while decoding block or state: " << err.get_msg());
   } catch (vm::VmVirtError &err) {
@@ -170,6 +179,33 @@ void AccountEventPublisher::publish_applied(BlockIdExt block_id, td::Ref<ShardSt
                           });
 }
 
+void AccountEventPublisher::publish_signed(BlockIdExt block_id, td::BufferSlice data) {
+  if (writer_.disabled() || !signed_seen_.insert(block_id).second) {
+    return;
+  }
+  signed_order_.push_back(block_id);
+  if (signed_order_.size() > kSignedSeenSize) {
+    signed_seen_.erase(signed_order_.front());
+    signed_order_.pop_front();
+  }
+
+  auto root = vm::std_boc_deserialize(data);
+  if (root.is_error()) {
+    LOG(ERROR) << "Account events: bad BoC of signed block " << block_id.to_str() << ": " << root.error();
+    return;
+  }
+  auto events = build_account_events_try(block_id, kCommitmentSigned, root.move_as_ok(), {});
+  if (events.is_error()) {
+    LOG(ERROR) << "Account events: failed to decode signed block " << block_id.to_str() << ": " << events.error();
+    return;
+  }
+  // Signed events skip pending_: they need nothing loaded, and only the applied ones must keep apply order.
+  for (auto &event : events.ok()) {
+    writer_.push(event.as_slice());
+  }
+  write_output();
+}
+
 void AccountEventPublisher::got_block_data(td::uint64 seq, td::Result<td::Ref<BlockData>> result) {
   if (pending_.empty() || seq < pending_.front().seq || seq - pending_.front().seq >= pending_.size()) {
     return;
@@ -179,7 +215,8 @@ void AccountEventPublisher::got_block_data(td::uint64 seq, td::Result<td::Ref<Bl
     LOG(ERROR) << "Account events: failed to load data of applied block " << entry.block_id.to_str() << ": "
                << result.error();
   } else {
-    auto events = build_account_events_try(entry.block_id, result.ok()->root_cell(), entry.state->root_cell());
+    auto events = build_account_events_try(entry.block_id, kCommitmentApplied, result.ok()->root_cell(),
+                                           entry.state->root_cell());
     if (events.is_error()) {
       LOG(ERROR) << "Account events: failed to decode applied block " << entry.block_id.to_str() << ": "
                  << events.error();

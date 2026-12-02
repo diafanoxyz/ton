@@ -687,6 +687,13 @@ td::actor::Task<> ValidatorManagerImpl::try_process_pending_block_finality_inner
   SCOPE_EXIT {
     active_broadcast_checks_.erase(block_id);
   };
+  // Kept for the account events: the block's transactions go out once it is checked here.
+  bool publish_signed = signatures->is_final() && !block_id.is_masterchain() &&
+                        is_valid_nonfinal_group(block_id.shard_full(), signatures->get_catchain_seqno());
+  td::BufferSlice signed_data;
+  if (publish_signed && !account_event_publisher_.empty()) {
+    signed_data = data.clone();
+  }
   BlockBroadcast broadcast = co_await create_broadcast(block_id, std::move(data), signatures, serialized_signatures);
   auto [task, promise] = td::actor::StartedTask<>::make_bridge();
   td::actor::create_actor<ValidateBroadcast>(
@@ -695,6 +702,18 @@ td::actor::Task<> ValidatorManagerImpl::try_process_pending_block_finality_inner
       std::move(promise), /* signatures_only = */ false, /* signatures_checked = */ true)
       .release();
   co_await std::move(task);
+  // Signed and checked. Upstream sends blockSigned only with nonfinal liteserver queries on, after the
+  // state is built; this sends it for every node, right away.
+  if (publish_signed && !db_event_publisher_.empty()) {
+    VLOG(validator, DEBUG) << "DB Event: blockSigned " << block_id;
+    td::actor::ask(db_event_publisher_, &DbEventPublisher::publish,
+                   create_tl_object<ton_api::db_event_blockSigned>(create_tl_block_id(block_id)))
+        .detach();
+  }
+  if (!signed_data.empty()) {
+    td::actor::send_closure(account_event_publisher_, &AccountEventPublisher::publish_signed, block_id,
+                            std::move(signed_data));
+  }
   co_return {};
 }
 
