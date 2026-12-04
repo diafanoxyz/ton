@@ -516,10 +516,11 @@ db.event.blockCandidateReceivedData block_id:tonNode.blockIdExt data:bytes = db.
 
 // Account events FIFO (--account-event-fifo), one event per account touched by a block.
 // commitment: 1 = processed, 2 = confirmed, 3 = finalized.
+// code_hash: hash of the account's code cell; zero without state or when the account is not active.
 // state: BoC of the account's ShardAccount after the block; empty if the account is no longer in the state.
 // transactions: BoC of each of the account's transactions in the block, in lt order.
-db.accountEvent.accountState block_id:tonNode.blockIdExt commitment:int address:int256 state:bytes
-    transactions:(vector bytes) = db.AccountEvent;
+db.accountEvent.accountState block_id:tonNode.blockIdExt commitment:int address:int256 code_hash:int256
+    state:bytes transactions:(vector bytes) = db.AccountEvent;
 
 ---functions---
 

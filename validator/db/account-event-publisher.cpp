@@ -41,6 +41,41 @@ constexpr td::int32 kCommitmentApplied = 3;
 // Signed blocks remembered to drop repeats.
 constexpr size_t kSignedSeenSize = 1024;
 
+// Hash of the account's code cell, or zero when it has none (uninit, frozen). Cells keep their hash, so
+// nothing is hashed here.
+td::Result<td::Bits256> account_code_hash(td::Ref<vm::CellSlice> shard_account) {
+  block::gen::ShardAccount::Record shard_record;
+  if (!tlb::csr_unpack(std::move(shard_account), shard_record)) {
+    return td::Status::Error("cannot unpack ShardAccount");
+  }
+  auto account = vm::load_cell_slice(shard_record.account);
+  if (block::gen::t_Account.get_tag(account) != block::gen::Account::account) {
+    return td::Bits256::zero();
+  }
+
+  block::gen::Account::Record_account account_record;
+  block::gen::AccountStorage::Record storage;
+  if (!(tlb::unpack_exact(account, account_record) && tlb::csr_unpack(account_record.storage, storage))) {
+    return td::Status::Error("cannot unpack Account");
+  }
+  if (block::gen::t_AccountState.get_tag(*storage.state) != block::gen::AccountState::account_active) {
+    return td::Bits256::zero();
+  }
+
+  // account_active$1 _:StateInit: skip the tag bit, then read the StateInit.
+  auto state_slice = storage.state.write();
+  block::gen::StateInit::Record state_init;
+  if (!(state_slice.advance(1) && tlb::unpack_exact(state_slice, state_init))) {
+    return td::Status::Error("cannot unpack StateInit");
+  }
+  auto code = state_init.code->prefetch_ref();
+  if (code.is_null()) {
+    return td::Bits256::zero();
+  }
+
+  return td::Bits256{code->get_hash().bits()};
+}
+
 // Builds one serialized db.accountEvent.accountState per account in the block's account_blocks. With a
 // null state_root the events carry no state.
 td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &block_id, td::int32 commitment,
@@ -96,6 +131,7 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
 
     // ShardAccount is stored inline in the accounts dictionary; it becomes the root cell of the state BoC.
     td::BufferSlice state_boc;
+    td::Bits256 code_hash = td::Bits256::zero();
     auto shard_account = accounts ? accounts->lookup(address.bits(), 256) : td::Ref<vm::CellSlice>{};
     if (shard_account.not_null()) {
       vm::CellBuilder builder;
@@ -109,10 +145,18 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
         return false;
       }
       state_boc = boc.move_as_ok();
+
+      auto hash = account_code_hash(shard_account);
+      if (hash.is_error()) {
+        error = hash.move_as_error_prefix(PSLICE() << "code hash of " << address.to_hex() << ": ");
+        return false;
+      }
+      code_hash = hash.move_as_ok();
     }
 
     auto event = create_tl_object<ton_api::db_accountEvent_accountState>(
-        create_tl_block_id(block_id), commitment, address, std::move(state_boc), std::move(transactions));
+        create_tl_block_id(block_id), commitment, address, code_hash, std::move(state_boc),
+        std::move(transactions));
     events.push_back(serialize_tl_object(event, true));
     return true;
   };
