@@ -730,7 +730,16 @@ void FullNodeShardImpl::get_stats_extra(td::Promise<std::string> promise) {
     f->unreliability_ = n.unreliability;
     res->neighbours_.push_back(std::move(f));
   }
-  promise.set_result(td::json_encode<std::string>(td::ToJson(*res), true));
+  auto stats = td::json_encode<std::string>(td::ToJson(*res), true);
+
+  // The rebroadcasters our external messages also go to, as one more key of the stats object.
+  std::string targets = ",\n\"direct_targets\": [";
+  for (const auto &[id, _] : rebroadcasters_) {
+    targets += (targets.back() == '[' ? "\"" : ", \"") + id.bits256_value().to_hex() + "\"";
+  }
+  targets += "]\n";
+  stats.insert(stats.rfind('}'), targets);
+  promise.set_result(std::move(stats));
 }
 
 FullNodeShardImpl::FullNodeShardImpl(ShardIdFull shard, PublicKeyHash local_id, adnl::AdnlNodeIdShort adnl_id,
