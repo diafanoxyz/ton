@@ -370,6 +370,14 @@ class OverlayImpl : public Overlay {
     del_peer(peer_id);
   }
 
+  void set_direct_broadcast_targets(std::vector<adnl::AdnlNodeIdShort> targets) override {
+    direct_broadcast_targets_ = std::move(targets);
+  }
+
+  const std::vector<adnl::AdnlNodeIdShort> &direct_broadcast_targets() const {
+    return direct_broadcast_targets_;
+  }
+
   // Check signature signed by `key`. If invalid, signatures from `message_from` will be rejected for 5 seconds
   td::Status check_signature_from_peer(PublicKey key, td::Slice message, td::Slice signature,
                                        adnl::AdnlNodeIdShort message_from = adnl::AdnlNodeIdShort::zero());
@@ -384,6 +392,8 @@ class OverlayImpl : public Overlay {
                                            std::vector<adnl::AdnlNodeIdShort> remove) override;
 
  private:
+  std::vector<adnl::AdnlNodeIdShort> direct_broadcast_targets_;
+
   template <class T>
   void process_query(adnl::AdnlNodeIdShort src, T &query, td::Promise<td::BufferSlice> promise) {
     callback_->receive_query(src, overlay_id_, serialize_tl_object(&query, true), std::move(promise));

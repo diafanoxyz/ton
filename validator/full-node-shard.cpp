@@ -54,6 +54,10 @@ namespace {
 constexpr const char *k_called_from_public = "public";
 constexpr size_t k_ed25519_signature_size = 64;
 constexpr td::uint32 k_public_plumtree_stats_store_limit = 3000;
+// Seconds a rebroadcaster stays a direct target after its last candidate or finality broadcast.
+constexpr double k_rebroadcaster_ttl = 600.0;
+// Most direct targets kept: each is one more packet per external message we send.
+constexpr size_t k_max_rebroadcasters = 16;
 
 }  // namespace
 
@@ -135,6 +139,7 @@ void FullNodeShardImpl::create_overlay() {
     td::actor::send_closure(overlays_, &overlay::Overlays::update_certificate, adnl_id_, overlay_id_, adnl_source,
                             adnl_source_cert_);
   }
+  push_direct_targets();
 }
 
 void FullNodeShardImpl::check_broadcast(PublicKeyHash src, td::BufferSlice broadcast, td::Promise<td::Unit> promise) {
@@ -266,6 +271,7 @@ void FullNodeShardImpl::process_block_candidate_broadcast(PublicKeyHash src, ton
     return;
   }
   VLOG(full_node, DEBUG) << "Received newBlockCandidate from " << src << ": " << block_id;
+  saw_rebroadcaster(src);
   td::actor::send_closure(full_node_, &FullNode::process_block_candidate_broadcast, block_id, cc_seqno,
                           validator_set_hash, std::move(data), BroadcastSource::public_overlay, false);
 }
@@ -275,8 +281,47 @@ void FullNodeShardImpl::process_broadcast(PublicKeyHash src, ton_api::tonNode_bl
   BlockFinalityBroadcast finality{block_id, block::BlockSignatureSet::fetch(query.signature_set_)};
 
   VLOG(full_node, DEBUG) << "Received blockFinalityBroadcast in public overlay from " << src << ": " << block_id;
+  saw_rebroadcaster(src);
   td::actor::send_closure(full_node_, &FullNode::process_block_finality_broadcast, std::move(finality),
                           BroadcastSource::public_overlay, false);
+}
+
+void FullNodeShardImpl::saw_rebroadcaster(PublicKeyHash src) {
+  if (src == local_id_) {
+    return;
+  }
+  adnl::AdnlNodeIdShort id{src};
+  bool is_new = !rebroadcasters_.contains(id);
+  rebroadcasters_[id] = td::Timestamp::in(k_rebroadcaster_ttl);
+  if (!is_new) {
+    return;
+  }
+
+  if (rebroadcasters_.size() > k_max_rebroadcasters) {
+    auto expires_first = [](const auto &left, const auto &right) { return left.second.at() < right.second.at(); };
+    auto oldest = std::min_element(rebroadcasters_.begin(), rebroadcasters_.end(), expires_first);
+    rebroadcasters_.erase(oldest);
+  }
+  LOG(WARNING) << "shard " << shard_.to_str() << ": direct external message target " << id << " ("
+               << rebroadcasters_.size() << " in all)";
+  push_direct_targets();
+}
+
+void FullNodeShardImpl::drop_expired_rebroadcasters() {
+  auto before = rebroadcasters_.size();
+  std::erase_if(rebroadcasters_, [](const auto &entry) { return entry.second.is_in_past(); });
+  if (rebroadcasters_.size() != before) {
+    push_direct_targets();
+  }
+}
+
+void FullNodeShardImpl::push_direct_targets() {
+  std::vector<adnl::AdnlNodeIdShort> targets;
+  for (const auto &[id, _] : rebroadcasters_) {
+    targets.push_back(id);
+  }
+  td::actor::send_closure(overlays_, &overlay::Overlays::set_direct_broadcast_targets, adnl_id_, overlay_id_,
+                          std::move(targets));
 }
 
 void FullNodeShardImpl::receive_broadcast(PublicKeyHash src, td::BufferSlice broadcast) {
@@ -349,6 +394,7 @@ void FullNodeShardImpl::alarm() {
     processed_ext_msg_broadcasts_.clear();
     my_ext_msg_broadcasts_.clear();
     cleanup_processed_ext_msg_at_ = td::Timestamp::in(60.0);
+    drop_expired_rebroadcasters();
   }
   alarm_timestamp().relax(reload_neighbours_at_);
   alarm_timestamp().relax(ping_neighbours_at_);

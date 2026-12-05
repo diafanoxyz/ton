@@ -17,6 +17,8 @@
     Copyright 2017-2020 Telegram Systems LLP
 */
 
+#include <algorithm>
+
 #include "adnl/adnl-node-id.hpp"
 #include "common/util.h"
 #include "keys/encryptor.h"
@@ -125,6 +127,14 @@ void BroadcastSimple::checked(OverlayImpl *overlay, td::Result<td::Unit> R) {
 void BroadcastSimple::run_continue(OverlayImpl *overlay) {
   auto B = serialize();
   auto nodes = overlay->get_broadcast_neighbours(overlay->propagate_broadcast_to());
+  // Broadcasts we start also go straight to the direct targets.
+  if (is_ours_) {
+    for (const auto &target : overlay->direct_broadcast_targets()) {
+      if (std::find(nodes.begin(), nodes.end(), target) == nodes.end()) {
+        nodes.push_back(target);
+      }
+    }
+  }
   auto manager = overlay->overlay_manager();
   for (auto &n : nodes) {
     td::actor::send_closure(manager, &OverlayManager::send_message, n, overlay->local_id(), overlay->overlay_id(),

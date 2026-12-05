@@ -691,6 +691,19 @@ void OverlayManager::forget_peer(adnl::AdnlNodeIdShort local_id, OverlayIdShort 
   td::actor::send_closure(it2->second.overlay, &Overlay::forget_peer, peer_id);
 }
 
+void OverlayManager::set_direct_broadcast_targets(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay,
+                                                  std::vector<adnl::AdnlNodeIdShort> targets) {
+  auto it = overlays_.find(local_id);
+  if (it == overlays_.end()) {
+    return;
+  }
+  auto it2 = it->second.find(overlay);
+  if (it2 == it->second.end()) {
+    return;
+  }
+  td::actor::send_closure(it2->second.overlay, &Overlay::set_direct_broadcast_targets, std::move(targets));
+}
+
 void PublicOverlayMetrics::collect(metrics::Context ctx) const {
   ctx.collect(metrics::Gauge<td::uint64>{peers}, "peer_memberships");
   double trees = static_cast<double>(eager_peers.trees);

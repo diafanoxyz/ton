@@ -106,6 +106,8 @@ class OverlayManager : public Overlays {
   void get_stats(td::Promise<tl_object_ptr<ton_api::engine_validator_overlaysStats>> promise) override;
 
   void forget_peer(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, adnl::AdnlNodeIdShort peer_id) override;
+  void set_direct_broadcast_targets(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay,
+                                    std::vector<adnl::AdnlNodeIdShort> targets) override;
 
   td::actor::Task<> collect(metrics::Context ctx) override;
   void absorb_metrics(OverlayMetrics delta, td::Promise<td::Unit> done) override;

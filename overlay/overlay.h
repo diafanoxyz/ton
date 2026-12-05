@@ -90,6 +90,7 @@ class Overlay : public td::actor::Actor {
   //virtual void receive_broadcast(td::BufferSlice data) = 0;
   //virtual void subscribe(std::unique_ptr<Overlays::Callback> callback) = 0;
   virtual void forget_peer(adnl::AdnlNodeIdShort peer_id) = 0;
+  virtual void set_direct_broadcast_targets(std::vector<adnl::AdnlNodeIdShort> targets) = 0;
 
   // Drain locally accumulated broadcast-content counts into the manager, fulfilling `done` afterwards.
   virtual void collect_metrics(td::Promise<td::Unit> done) = 0;

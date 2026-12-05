@@ -96,6 +96,10 @@ class FullNodeShardImpl : public FullNodeShard {
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcastCompressed &query);
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcastCompressedV2 &query);
   void process_block_candidate_broadcast(PublicKeyHash src, ton_api::tonNode_Broadcast &query);
+  // Rebroadcasters copy candidates from the protected overlay; our external messages go straight to them.
+  void saw_rebroadcaster(PublicKeyHash src);
+  void drop_expired_rebroadcasters();
+  void push_direct_targets();
 
   template <class T>
   void process_broadcast(PublicKeyHash, T &) {
@@ -169,6 +173,8 @@ class FullNodeShardImpl : public FullNodeShard {
   td::Timestamp reload_neighbours_at_;
   td::Timestamp ping_neighbours_at_;
   adnl::AdnlNodeIdShort last_pinged_neighbour_ = adnl::AdnlNodeIdShort::zero();
+  // Rebroadcasters seen recently and when each stops being a direct target.
+  std::map<adnl::AdnlNodeIdShort, td::Timestamp> rebroadcasters_;
 
   bool active_;
 

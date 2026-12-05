@@ -504,6 +504,9 @@ class Overlays : public td::actor::Actor {
   virtual void get_stats(td::Promise<tl_object_ptr<ton_api::engine_validator_overlaysStats>> promise) = 0;
 
   virtual void forget_peer(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay, adnl::AdnlNodeIdShort peer_id) = 0;
+  // Peers that also get every simple broadcast this node starts in the overlay.
+  virtual void set_direct_broadcast_targets(adnl::AdnlNodeIdShort local_id, OverlayIdShort overlay,
+                                            std::vector<adnl::AdnlNodeIdShort> targets) = 0;
 
   virtual td::actor::Task<> collect(metrics::Context ctx) {
     co_return {};
