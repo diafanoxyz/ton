@@ -25,6 +25,7 @@
 
 #include "common/refcnt.hpp"
 #include "db/account-event-publisher.hpp"
+#include "db/external-message-publisher.hpp"
 #include "db/db-event-publisher.hpp"
 #include "impl/ext-message-pool.hpp"
 #include "interfaces/db.h"
@@ -414,6 +415,8 @@ class ValidatorManagerImpl : public ValidatorManager {
   //void get_block_description(BlockIdExt block_id, td::Promise<BlockDescription> promise) override;
 
   td::actor::Task<> new_external_message_broadcast(td::BufferSlice data, int priority) override;
+  // Hands a received external message to the external message FIFO, if there is one.
+  void publish_external_message(td::int64 received_at_ms, td::Ref<ExtMessage> message);
   td::actor::Task<> new_external_message_query(td::BufferSlice data) override;
   td::actor::Task<> new_external_message_query_cont(td::Ref<ExtMessage> message,
                                                     td::actor::StartedTask<> wait_allow_broadcast);
@@ -817,6 +820,7 @@ class ValidatorManagerImpl : public ValidatorManager {
 
   td::actor::ActorOwn<DbEventPublisher> db_event_publisher_;
   td::actor::ActorOwn<AccountEventPublisher> account_event_publisher_;
+  td::actor::ActorOwn<ExternalMessagePublisher> external_message_publisher_;
 
   struct NonfinalGroupInfo {
     BlockIdExt last_accepted, last_candidate;

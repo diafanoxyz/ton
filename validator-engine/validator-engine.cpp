@@ -1712,6 +1712,7 @@ td::Status ValidatorEngine::load_global_config() {
   validator_options_.write().set_db_event_fifo_path(db_event_fifo_path_);
   validator_options_.write().set_db_event_fifo_with_data(db_event_fifo_with_data_);
   validator_options_.write().set_account_event_fifo_path(account_event_fifo_path_);
+  validator_options_.write().set_external_message_fifo_path(external_message_fifo_path_);
 
   for (auto &id : config_.collator_node_whitelist) {
     validator_options_.write().set_collator_node_whitelisted_validator(id, true);
@@ -6397,6 +6398,14 @@ int main(int argc, char *argv[]) {
                [&](td::Slice s) {
                  acts.push_back([&x, s = s.str()]() {
                    td::actor::send_closure(x, &ValidatorEngine::set_account_event_fifo_path, s);
+                 });
+               });
+  p.add_option('\0', "external-message-fifo",
+               "path to FIFO pipe for publishing each external message the node receives, before any block "
+               "includes it",
+               [&](td::Slice s) {
+                 acts.push_back([&x, s = s.str()]() {
+                   td::actor::send_closure(x, &ValidatorEngine::set_external_message_fifo_path, s);
                  });
                });
   p.add_checked_option('\0', "exporter-address", "address to bind for HTTP metrics exporter", [&](td::Slice arg) {

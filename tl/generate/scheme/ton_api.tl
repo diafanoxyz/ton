@@ -522,6 +522,13 @@ db.event.blockCandidateReceivedData block_id:tonNode.blockIdExt data:bytes = db.
 db.accountEvent.accountState block_id:tonNode.blockIdExt commitment:int address:int256 code_hash:int256
     state:bytes transactions:(vector bytes) = db.AccountEvent;
 
+// External messages FIFO (--external-message-fifo), one event per external message the node takes in,
+// before any block includes it.
+// received_at_ms: unix ms when the node received it. hash: hash of the message cell.
+// workchain, address: its destination. data: BoC of the message.
+db.externalMessage.received received_at_ms:long hash:int256 workchain:int address:int256 data:bytes
+    = db.ExternalMessage;
+
 ---functions---
 
 ---types---

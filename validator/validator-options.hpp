@@ -173,6 +173,9 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   std::string get_account_event_fifo_path() const override {
     return account_event_fifo_path_;
   }
+  std::string get_external_message_fifo_path() const override {
+    return external_message_fifo_path_;
+  }
   NewConsensusConfig::NoncriticalParams get_noncritical_params(
       ShardIdFull shard, td::uint32 cc_seqno, const NewConsensusConfig::NoncriticalParams& config) const override {
     for (auto& o : noncritical_params_overrides_) {
@@ -310,6 +313,9 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   void set_account_event_fifo_path(std::string value) override {
     account_event_fifo_path_ = std::move(value);
   }
+  void set_external_message_fifo_path(std::string value) override {
+    external_message_fifo_path_ = std::move(value);
+  }
   void set_noncritical_params_overrides(std::vector<NoncriticalParamsOverride> value) override {
     noncritical_params_overrides_ = std::move(value);
   }
@@ -377,6 +383,7 @@ struct ValidatorManagerOptionsImpl : public ValidatorManagerOptions {
   std::string db_event_fifo_path_;
   bool db_event_fifo_with_data_ = false;
   std::string account_event_fifo_path_;
+  std::string external_message_fifo_path_;
   std::vector<NoncriticalParamsOverride> noncritical_params_overrides_;
   td::Ref<ExtMessagePoolOptions> ext_message_pool_options_{true};
   td::Ref<RegistryVotingConfig> registry_voting_config_{true};

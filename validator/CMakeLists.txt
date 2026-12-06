@@ -25,6 +25,8 @@ set(VALIDATOR_DB_SOURCE
   db/db-utils.h
   db/account-event-publisher.cpp
   db/account-event-publisher.hpp
+  db/external-message-publisher.cpp
+  db/external-message-publisher.hpp
   db/db-event-publisher.cpp
   db/db-event-publisher.hpp
   db/fifo-frame-writer.cpp

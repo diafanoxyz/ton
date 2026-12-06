@@ -423,7 +423,13 @@ void ValidatorManagerImpl::get_key_block_proof_link(BlockIdExt block_id, td::Pro
   td::actor::send_closure(db_, &Db::get_key_block_proof, block_id, std::move(P));
 }
 
+// Unix ms now, the receive time of an external message.
+static td::int64 now_ms() {
+  return static_cast<td::int64>(td::Clocks::system() * 1000);
+}
+
 td::actor::Task<> ValidatorManagerImpl::new_external_message_broadcast(td::BufferSlice data, int priority) {
+  auto received_at_ms = now_ms();
   if (!started_) {
     ++ext_message_not_ready_;
     co_return td::Status::Error(ErrorCode::notready, "node not synced");
@@ -438,6 +444,7 @@ td::actor::Task<> ValidatorManagerImpl::new_external_message_broadcast(td::Buffe
     co_return r_check_result.move_as_error();
   }
   auto check_result = r_check_result.move_as_ok();
+  publish_external_message(received_at_ms, check_result.message);
   auto allow_broadcast = co_await std::move(check_result.wait_allow_broadcast).wrap();
   if (allow_broadcast.is_error()) {
     VLOG(validator, DEBUG) << "Dropping external message broadcast (prio=" << priority
@@ -450,12 +457,21 @@ td::actor::Task<> ValidatorManagerImpl::new_external_message_broadcast(td::Buffe
 }
 
 td::actor::Task<> ValidatorManagerImpl::new_external_message_query(td::BufferSlice data) {
+  auto received_at_ms = now_ms();
   auto [message, wait_allow_broadcast] =
       co_await td::actor::ask(ext_message_pool_, &ExtMessagePool::check_add_external_message, std::move(data),
                               opts_->get_ext_message_pool_options()->local_ls_message_priority,
                               /* add_to_mempool = */ is_validator() || is_collator());
+  publish_external_message(received_at_ms, message);
   new_external_message_query_cont(std::move(message), std::move(wait_allow_broadcast)).start().detach();
   co_return td::Unit{};
+}
+
+void ValidatorManagerImpl::publish_external_message(td::int64 received_at_ms, td::Ref<ExtMessage> message) {
+  if (!external_message_publisher_.empty()) {
+    td::actor::send_closure(external_message_publisher_, &ExternalMessagePublisher::publish, received_at_ms,
+                            std::move(message));
+  }
 }
 
 td::actor::Task<> ValidatorManagerImpl::new_external_message_query_cont(td::Ref<ExtMessage> message,
@@ -2036,6 +2052,10 @@ void ValidatorManagerImpl::start_up() {
   if (!opts_->get_account_event_fifo_path().empty()) {
     account_event_publisher_ = td::actor::create_actor<AccountEventPublisher>(
         "account-events", opts_->get_account_event_fifo_path(), actor_id(this));
+  }
+  if (!opts_->get_external_message_fifo_path().empty()) {
+    external_message_publisher_ = td::actor::create_actor<ExternalMessagePublisher>(
+        "external-messages", opts_->get_external_message_fifo_path());
   }
 
   check_waiters_at_ = td::Timestamp::in(1.0);
