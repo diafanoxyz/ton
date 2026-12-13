@@ -58,6 +58,12 @@ constexpr td::uint32 k_public_plumtree_stats_store_limit = 3000;
 constexpr double k_rebroadcaster_ttl = 600.0;
 // Most direct targets kept: each is one more packet per external message we send.
 constexpr size_t k_max_rebroadcasters = 16;
+// Seconds between pings that keep the connection to each direct target open, well under QUIC's 15 s idle close.
+constexpr double k_rebroadcaster_ping_interval = 2.0;
+// Each block delivered first multiplies every target's score by this, so the score follows the current collator.
+constexpr double k_first_delivery_decay = 0.97;
+// Blocks remembered to tell the first delivery of a block from the later ones.
+constexpr size_t k_recent_blocks = 256;
 
 }  // namespace
 
@@ -271,7 +277,7 @@ void FullNodeShardImpl::process_block_candidate_broadcast(PublicKeyHash src, ton
     return;
   }
   VLOG(full_node, DEBUG) << "Received newBlockCandidate from " << src << ": " << block_id;
-  saw_rebroadcaster(src);
+  saw_rebroadcaster(src, block_id);
   td::actor::send_closure(full_node_, &FullNode::process_block_candidate_broadcast, block_id, cc_seqno,
                           validator_set_hash, std::move(data), BroadcastSource::public_overlay, false);
 }
@@ -281,35 +287,81 @@ void FullNodeShardImpl::process_broadcast(PublicKeyHash src, ton_api::tonNode_bl
   BlockFinalityBroadcast finality{block_id, block::BlockSignatureSet::fetch(query.signature_set_)};
 
   VLOG(full_node, DEBUG) << "Received blockFinalityBroadcast in public overlay from " << src << ": " << block_id;
-  saw_rebroadcaster(src);
+  saw_rebroadcaster(src, block_id);
   td::actor::send_closure(full_node_, &FullNode::process_block_finality_broadcast, std::move(finality),
                           BroadcastSource::public_overlay, false);
 }
 
-void FullNodeShardImpl::saw_rebroadcaster(PublicKeyHash src) {
+void FullNodeShardImpl::saw_rebroadcaster(PublicKeyHash src, const BlockIdExt &block_id) {
   if (src == local_id_) {
     return;
   }
   adnl::AdnlNodeIdShort id{src};
   bool is_new = !rebroadcasters_.contains(id);
-  rebroadcasters_[id] = td::Timestamp::in(k_rebroadcaster_ttl);
+  auto &target = rebroadcasters_[id];
+  target.expires_at = td::Timestamp::in(k_rebroadcaster_ttl);
+  if (is_first_delivery(block_id)) {
+    for (auto &[_, other] : rebroadcasters_) {
+      other.first_deliveries *= k_first_delivery_decay;
+    }
+    target.first_deliveries += 1.0;
+  }
   if (!is_new) {
     return;
   }
 
   if (rebroadcasters_.size() > k_max_rebroadcasters) {
-    auto expires_first = [](const auto &left, const auto &right) { return left.second.at() < right.second.at(); };
-    auto oldest = std::min_element(rebroadcasters_.begin(), rebroadcasters_.end(), expires_first);
-    rebroadcasters_.erase(oldest);
+    drop_slowest_rebroadcaster();
   }
   LOG(WARNING) << "shard " << shard_.to_str() << ": direct external message target " << id << " ("
                << rebroadcasters_.size() << " in all)";
   push_direct_targets();
+  ping_rebroadcaster(id);
+}
+
+// True the first time the block reaches us, from any target.
+bool FullNodeShardImpl::is_first_delivery(const BlockIdExt &block_id) {
+  if (!recent_blocks_.insert(block_id).second) {
+    return false;
+  }
+  recent_blocks_order_.push(block_id);
+  if (recent_blocks_order_.size() > k_recent_blocks) {
+    recent_blocks_.erase(recent_blocks_order_.front());
+    recent_blocks_order_.pop();
+  }
+
+  return true;
+}
+
+// Drops the target that delivers blocks first least often: the one farthest from the collators.
+void FullNodeShardImpl::drop_slowest_rebroadcaster() {
+  auto is_slower = [](const auto &left, const auto &right) {
+    if (left.second.first_deliveries != right.second.first_deliveries) {
+      return left.second.first_deliveries < right.second.first_deliveries;
+    }
+    return left.second.expires_at.at() < right.second.expires_at.at();
+  };
+  auto slowest = std::min_element(rebroadcasters_.begin(), rebroadcasters_.end(), is_slower);
+  rebroadcasters_.erase(slowest);
+}
+
+void FullNodeShardImpl::ping_rebroadcasters() {
+  for (const auto &[id, _] : rebroadcasters_) {
+    ping_rebroadcaster(id);
+  }
+}
+
+// A query opens our outbound connection to the target, so our next external message does not wait for a handshake.
+void FullNodeShardImpl::ping_rebroadcaster(adnl::AdnlNodeIdShort id) {
+  auto ignore_answer = [](td::Result<td::BufferSlice>) {};
+  td::BufferSlice query = create_serialize_tl_object<ton_api::tonNode_getCapabilities>();
+  td::actor::send_closure(overlays_, &overlay::Overlays::send_query, id, adnl_id_, overlay_id_, "ping direct target",
+                          std::move(ignore_answer), td::Timestamp::in(1.0), std::move(query), 1024);
 }
 
 void FullNodeShardImpl::drop_expired_rebroadcasters() {
   auto before = rebroadcasters_.size();
-  std::erase_if(rebroadcasters_, [](const auto &entry) { return entry.second.is_in_past(); });
+  std::erase_if(rebroadcasters_, [](const auto &entry) { return entry.second.expires_at.is_in_past(); });
   if (rebroadcasters_.size() != before) {
     push_direct_targets();
   }
@@ -390,6 +442,10 @@ void FullNodeShardImpl::alarm() {
     ping_neighbours();
     ping_neighbours_at_ = td::Timestamp::in(td::Random::fast(0.5, 1.0));
   }
+  if (ping_rebroadcasters_at_ && ping_rebroadcasters_at_.is_in_past()) {
+    ping_rebroadcasters();
+    ping_rebroadcasters_at_ = td::Timestamp::in(k_rebroadcaster_ping_interval);
+  }
   if (cleanup_processed_ext_msg_at_ && cleanup_processed_ext_msg_at_.is_in_past()) {
     processed_ext_msg_broadcasts_.clear();
     my_ext_msg_broadcasts_.clear();
@@ -399,6 +455,7 @@ void FullNodeShardImpl::alarm() {
   alarm_timestamp().relax(reload_neighbours_at_);
   alarm_timestamp().relax(ping_neighbours_at_);
   alarm_timestamp().relax(cleanup_processed_ext_msg_at_);
+  alarm_timestamp().relax(ping_rebroadcasters_at_);
 }
 
 void FullNodeShardImpl::start_up() {
@@ -415,6 +472,7 @@ void FullNodeShardImpl::start_up() {
   reload_neighbours_at_ = td::Timestamp::now();
   ping_neighbours_at_ = td::Timestamp::now();
   cleanup_processed_ext_msg_at_ = td::Timestamp::now();
+  ping_rebroadcasters_at_ = td::Timestamp::now();
   alarm_timestamp().relax(td::Timestamp::now());
 }
 
@@ -736,6 +794,13 @@ void FullNodeShardImpl::get_stats_extra(td::Promise<std::string> promise) {
   std::string targets = ",\n\"direct_targets\": [";
   for (const auto &[id, _] : rebroadcasters_) {
     targets += (targets.back() == '[' ? "\"" : ", \"") + id.bits256_value().to_hex() + "\"";
+  }
+  targets += "],\n\"direct_target_first_deliveries\": [";
+  for (const auto &[_, target] : rebroadcasters_) {
+    if (targets.back() != '[') {
+      targets += ", ";
+    }
+    targets += PSTRING() << target.first_deliveries;
   }
   targets += "]\n";
   stats.insert(stats.rfind('}'), targets);

@@ -18,6 +18,7 @@
 */
 #pragma once
 
+#include <queue>
 #include <set>
 
 #include "auto/tl/ton_api.h"
@@ -97,9 +98,13 @@ class FullNodeShardImpl : public FullNodeShard {
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcastCompressedV2 &query);
   void process_block_candidate_broadcast(PublicKeyHash src, ton_api::tonNode_Broadcast &query);
   // Rebroadcasters copy candidates from the protected overlay; our external messages go straight to them.
-  void saw_rebroadcaster(PublicKeyHash src);
+  void saw_rebroadcaster(PublicKeyHash src, const BlockIdExt &block_id);
+  bool is_first_delivery(const BlockIdExt &block_id);
+  void drop_slowest_rebroadcaster();
   void drop_expired_rebroadcasters();
   void push_direct_targets();
+  void ping_rebroadcasters();
+  void ping_rebroadcaster(adnl::AdnlNodeIdShort id);
 
   template <class T>
   void process_broadcast(PublicKeyHash, T &) {
@@ -174,7 +179,14 @@ class FullNodeShardImpl : public FullNodeShard {
   td::Timestamp ping_neighbours_at_;
   adnl::AdnlNodeIdShort last_pinged_neighbour_ = adnl::AdnlNodeIdShort::zero();
   // Rebroadcasters seen recently and when each stops being a direct target.
-  std::map<adnl::AdnlNodeIdShort, td::Timestamp> rebroadcasters_;
+  struct Rebroadcaster {
+    td::Timestamp expires_at;
+    // Blocks this target delivered to us before anyone else, recent ones weighing more.
+    double first_deliveries = 0.0;
+  };
+  std::map<adnl::AdnlNodeIdShort, Rebroadcaster> rebroadcasters_;
+  std::set<BlockIdExt> recent_blocks_;
+  std::queue<BlockIdExt> recent_blocks_order_;
 
   bool active_;
 
@@ -183,6 +195,7 @@ class FullNodeShardImpl : public FullNodeShard {
   std::set<td::Bits256> my_ext_msg_broadcasts_;
   std::set<td::Bits256> processed_ext_msg_broadcasts_;
   td::Timestamp cleanup_processed_ext_msg_at_;
+  td::Timestamp ping_rebroadcasters_at_;
 };
 
 }  // namespace fullnode
