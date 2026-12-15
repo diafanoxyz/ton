@@ -38,10 +38,11 @@ namespace {
 constexpr size_t kMaxPendingBlocks = 256;
 constexpr size_t kMaxOutputBytes = 64 << 20;
 // Values of db.accountEvent.accountState.commitment.
+constexpr td::int32 kCommitmentCandidate = 1;
 constexpr td::int32 kCommitmentSigned = 2;
 constexpr td::int32 kCommitmentApplied = 3;
-// Signed blocks remembered to drop repeats.
-constexpr size_t kSignedSeenSize = 1024;
+// Candidate and signed blocks remembered per stage to drop repeats.
+constexpr size_t kSeenSize = 1024;
 // A block whose events take longer than this to build is logged, with its size.
 constexpr double kSlowBuildSeconds = 0.2;
 
@@ -80,8 +81,60 @@ td::Result<td::Bits256> account_code_hash(td::Ref<vm::CellSlice> shard_account) 
   return td::Bits256{code->get_hash().bits()};
 }
 
+// Root of the block's new state as its state update carries it: the cells the block changed, the rest
+// pruned with their hashes kept.
+td::Result<td::Ref<vm::Cell>> updated_state_root(td::Ref<vm::Cell> state_update) {
+  vm::CellSlice update{vm::NoVm(), std::move(state_update)};
+  if (update.special_type() != vm::Cell::SpecialType::MerkleUpdate || update.size_refs() != 2) {
+    return td::Status::Error("state_update is not a Merkle update");
+  }
+
+  return update.prefetch_ref(1)->virtualize(0);
+}
+
+// Fills accounts with the accounts dictionary of the block's new state; left empty when the update
+// cannot give it.
+void updated_accounts(const BlockIdExt &block_id, td::Ref<vm::Cell> state_update,
+                      std::optional<vm::AugmentedDictionary> &accounts) {
+  auto root = updated_state_root(std::move(state_update));
+  block::gen::ShardStateUnsplit::Record state;
+  try {
+    if (root.is_ok() && tlb::unpack_cell(root.move_as_ok(), state)) {
+      accounts.emplace(vm::load_cell_slice_ref(state.accounts), 256, block::tlb::aug_ShardAccounts);
+    }
+  } catch (vm::VmVirtError &) {
+  } catch (vm::VmError &) {
+  } catch (vm::CellSlice::CellReadError &) {
+  }
+  if (!accounts) {
+    LOG(WARNING) << "Account events: no new state in block " << block_id.to_str() << ", code hashes left zero";
+  }
+}
+
+// Code hash of an account in the block's new state; zero when that side lacks it (gone or pruned).
+td::Bits256 updated_code_hash(std::optional<vm::AugmentedDictionary> &accounts, const td::Bits256 &address) {
+  if (!accounts) {
+    return td::Bits256::zero();
+  }
+  try {
+    auto shard_account = accounts->lookup(address.bits(), 256);
+    if (shard_account.is_null()) {
+      return td::Bits256::zero();
+    }
+    auto hash = account_code_hash(std::move(shard_account));
+
+    return hash.is_ok() ? hash.move_as_ok() : td::Bits256::zero();
+  } catch (vm::VmVirtError &) {
+    return td::Bits256::zero();
+  } catch (vm::VmError &) {
+    return td::Bits256::zero();
+  } catch (vm::CellSlice::CellReadError &) {
+    return td::Bits256::zero();
+  }
+}
+
 // Builds one serialized db.accountEvent.accountState per account in the block's account_blocks. With a
-// null state_root the events carry no state.
+// null state_root the events carry no state, and the code hashes come from the block's state update.
 td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &block_id, td::int32 commitment,
                                                               td::Ref<vm::Cell> block_root,
                                                               td::Ref<vm::Cell> state_root) {
@@ -90,8 +143,11 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
   if (!(tlb::unpack_cell(std::move(block_root), block) && tlb::unpack_cell(block.extra, extra))) {
     return td::Status::Error("cannot unpack block extra");
   }
+  bool with_state = state_root.not_null();
   std::optional<vm::AugmentedDictionary> accounts;
-  if (state_root.not_null()) {
+  if (!with_state) {
+    updated_accounts(block_id, block.state_update, accounts);
+  } else {
     block::gen::ShardStateUnsplit::Record state;
     if (!tlb::unpack_cell(std::move(state_root), state)) {
       return td::Status::Error("cannot unpack shard state");
@@ -136,7 +192,10 @@ td::Result<std::vector<td::BufferSlice>> build_account_events(const BlockIdExt &
     // ShardAccount is stored inline in the accounts dictionary; it becomes the root cell of the state BoC.
     td::BufferSlice state_boc;
     td::Bits256 code_hash = td::Bits256::zero();
-    auto shard_account = accounts ? accounts->lookup(address.bits(), 256) : td::Ref<vm::CellSlice>{};
+    if (!with_state) {
+      code_hash = updated_code_hash(accounts, address);
+    }
+    auto shard_account = with_state ? accounts->lookup(address.bits(), 256) : td::Ref<vm::CellSlice>{};
     if (shard_account.not_null()) {
       vm::CellBuilder builder;
       if (!builder.append_cellslice_bool(shard_account)) {
@@ -286,7 +345,7 @@ void AccountEventPublisher::publish_applied(BlockIdExt block_id, td::Ref<ShardSt
     return;
   }
   td::uint64 seq = next_seq_++;
-  pending_.push_back(PendingBlock{seq, block_id, std::move(state), false, {}});
+  pending_.push_back(PendingBlock{seq, block_id, kCommitmentApplied, std::move(state), false, {}});
   td::actor::send_closure(manager_, &ValidatorManagerInterface::get_block_data_from_db_short, block_id,
                           [SelfId = actor_id(this), seq](td::Result<td::Ref<BlockData>> result) {
                             td::actor::send_closure(SelfId, &AccountEventPublisher::got_block_data, seq,
@@ -294,42 +353,60 @@ void AccountEventPublisher::publish_applied(BlockIdExt block_id, td::Ref<ShardSt
                           });
 }
 
-void AccountEventPublisher::publish_signed(BlockIdExt block_id, td::BufferSlice data) {
-  if (writer_.disabled() || !signed_seen_.insert(block_id).second) {
-    return;
+bool AccountEventPublisher::SeenBlocks::first(const BlockIdExt &block_id, size_t limit) {
+  if (!blocks.insert(block_id).second) {
+    return false;
   }
-  signed_order_.push_back(block_id);
-  if (signed_order_.size() > kSignedSeenSize) {
-    signed_seen_.erase(signed_order_.front());
-    signed_order_.pop_front();
+  order.push_back(block_id);
+  if (order.size() > limit) {
+    blocks.erase(order.front());
+    order.pop_front();
   }
 
-  if (signed_pending_.size() >= kMaxPendingBlocks) {
-    writer_.drop_events(1, "pending signed block queue is full, a whole block was dropped");
-    return;
-  }
-  // Signed blocks need nothing loaded; they keep the order they arrived in, apart from the applied ones.
-  td::uint64 seq = next_signed_seq_++;
-  signed_pending_.push_back(PendingBlock{seq, block_id, {}, false, {}});
-  auto promise = [SelfId = actor_id(this), seq](td::Result<std::vector<td::BufferSlice>> result) {
-    td::actor::send_closure(SelfId, &AccountEventPublisher::got_signed_events, seq, std::move(result));
-  };
-  build_in_worker(block_id, kCommitmentSigned, {}, std::move(data), {}, std::move(promise));
+  return true;
 }
 
-void AccountEventPublisher::got_signed_events(td::uint64 seq, td::Result<std::vector<td::BufferSlice>> result) {
-  PendingBlock *entry = find_pending(signed_pending_, seq);
+void AccountEventPublisher::publish_signed(BlockIdExt block_id, td::BufferSlice data) {
+  if (writer_.disabled() || !signed_seen_.first(block_id, kSeenSize)) {
+    return;
+  }
+  publish_unapplied(block_id, kCommitmentSigned, std::move(data));
+}
+
+void AccountEventPublisher::publish_candidate(BlockIdExt block_id, td::BufferSlice data) {
+  if (writer_.disabled() || !candidate_seen_.first(block_id, kSeenSize)) {
+    return;
+  }
+  publish_unapplied(block_id, kCommitmentCandidate, std::move(data));
+}
+
+void AccountEventPublisher::publish_unapplied(BlockIdExt block_id, td::int32 commitment, td::BufferSlice data) {
+  if (unapplied_pending_.size() >= kMaxPendingBlocks) {
+    writer_.drop_events(1, "pending candidate/signed block queue is full, a whole block was dropped");
+    return;
+  }
+  // These blocks need nothing loaded; they keep the order they arrived in, apart from the applied ones.
+  td::uint64 seq = next_unapplied_seq_++;
+  unapplied_pending_.push_back(PendingBlock{seq, block_id, commitment, {}, false, {}});
+  auto promise = [SelfId = actor_id(this), seq](td::Result<std::vector<td::BufferSlice>> result) {
+    td::actor::send_closure(SelfId, &AccountEventPublisher::got_unapplied_events, seq, std::move(result));
+  };
+  build_in_worker(block_id, commitment, {}, std::move(data), {}, std::move(promise));
+}
+
+void AccountEventPublisher::got_unapplied_events(td::uint64 seq, td::Result<std::vector<td::BufferSlice>> result) {
+  PendingBlock *entry = find_pending(unapplied_pending_, seq);
   if (entry == nullptr) {
     return;
   }
   if (result.is_error()) {
-    LOG(ERROR) << "Account events: failed to decode signed block " << entry->block_id.to_str() << ": "
-               << result.error();
+    LOG(ERROR) << "Account events: failed to decode block " << entry->block_id.to_str() << " (commitment "
+               << entry->commitment << "): " << result.error();
   } else {
     entry->events = result.move_as_ok();
   }
   entry->ready = true;
-  flush(signed_pending_);
+  flush(unapplied_pending_);
 }
 
 AccountEventPublisher::PendingBlock *AccountEventPublisher::find_pending(std::deque<PendingBlock> &queue,

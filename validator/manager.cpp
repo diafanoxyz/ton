@@ -614,6 +614,13 @@ td::actor::Task<> ValidatorManagerImpl::add_cached_block_data(BlockIdExt block_i
   VLOG(validator, DEBUG) << "Add cached block data " << block_id;
   cached_block_data_.put(block_id, data.clone());
   td::BufferSlice event_data = data.clone();
+  // Candidate account events leave before anything here waits on the block.
+  bool publish_candidate = !account_event_publisher_.empty() && !block_id.is_masterchain() &&
+                           is_valid_nonfinal_group(block_id.shard_full(), cc_seqno);
+  if (publish_candidate) {
+    td::actor::send_closure(account_event_publisher_, &AccountEventPublisher::publish_candidate, block_id,
+                            data.clone());
+  }
   if (!block_id.is_masterchain()) {
     {
       auto it = wait_block_data_.find(block_id);
