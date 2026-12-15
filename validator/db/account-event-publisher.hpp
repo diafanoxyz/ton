@@ -36,7 +36,9 @@ namespace ton::validator {
 // block. Events are framed like the DB events FIFO with data (FifoFrameWriter). Applied blocks leave in
 // the order they were applied, signed ones as they arrive, and the accounts of one block in address order.
 //
-// The block bytes are loaded from the DB and decoded in this actor, never in the validator manager.
+// The block bytes are loaded from the DB, and each block is decoded in a short-lived worker actor of its own,
+// never in the validator manager or this actor: a block with large account states can take seconds, and the
+// other blocks' events must not wait behind it.
 // The node is never blocked: whole events are dropped when a queue is full or there is no reader.
 class AccountEventPublisher : public td::actor::Actor {
  public:
@@ -55,8 +57,8 @@ class AccountEventPublisher : public td::actor::Actor {
   td::actor::ActorId<ValidatorManagerInterface> manager_;
   FifoFrameWriter writer_;
 
-  // Blocks wait in pending_ until their bytes are loaded and decoded, then their events move in order to
-  // writer_.
+  // Applied blocks wait in pending_ until their bytes are loaded and decoded, signed ones in signed_pending_
+  // until decoded; then their events move to writer_ in the order the blocks came.
   struct PendingBlock {
     td::uint64 seq;
     BlockIdExt block_id;
@@ -66,13 +68,20 @@ class AccountEventPublisher : public td::actor::Actor {
   };
   std::deque<PendingBlock> pending_;
   td::uint64 next_seq_ = 0;
+  std::deque<PendingBlock> signed_pending_;
+  td::uint64 next_signed_seq_ = 0;
 
   // Recently published signed blocks, oldest first, to drop repeats.
   std::set<BlockIdExt> signed_seen_;
   std::deque<BlockIdExt> signed_order_;
 
   void got_block_data(td::uint64 seq, td::Result<td::Ref<BlockData>> result);
-  void flush_pending();
+  void got_applied_events(td::uint64 seq, td::Result<std::vector<td::BufferSlice>> result);
+  void got_signed_events(td::uint64 seq, td::Result<std::vector<td::BufferSlice>> result);
+  // The block with this seq in queue, or nullptr when it is no longer there.
+  static PendingBlock *find_pending(std::deque<PendingBlock> &queue, td::uint64 seq);
+  // Moves the events of the ready blocks at the front of queue to writer_.
+  void flush(std::deque<PendingBlock> &queue);
   void write_output();
 };
 

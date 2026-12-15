@@ -17,11 +17,13 @@
 
 #include "account-event-publisher.hpp"
 
+#include <algorithm>
 #include <optional>
 
 #include "auto/tl/ton_api.h"
 #include "block/block-auto.h"
 #include "block/block-parse.h"
+#include "td/utils/Timer.h"
 #include "td/utils/port/signals.h"
 #include "tl-utils/tl-utils.hpp"
 #include "ton/ton-tl.hpp"
@@ -40,6 +42,8 @@ constexpr td::int32 kCommitmentSigned = 2;
 constexpr td::int32 kCommitmentApplied = 3;
 // Signed blocks remembered to drop repeats.
 constexpr size_t kSignedSeenSize = 1024;
+// A block whose events take longer than this to build is logged, with its size.
+constexpr double kSlowBuildSeconds = 0.2;
 
 // Hash of the account's code cell, or zero when it has none (uninit, frozen). Cells keep their hash, so
 // nothing is hashed here.
@@ -184,6 +188,73 @@ td::Result<std::vector<td::BufferSlice>> build_account_events_try(const BlockIdE
     return td::Status::Error("cell write error while copying an account");
   }
 }
+// Builds the events of one block on its own actor, then stops. The block comes as a root cell or, for a signed
+// block, as its BoC. A null state builds events without state.
+class AccountEventBuilder : public td::actor::Actor {
+ public:
+  AccountEventBuilder(BlockIdExt block_id, td::int32 commitment, td::Ref<vm::Cell> block_root,
+                      td::BufferSlice block_boc, td::Ref<ShardState> state,
+                      td::Promise<std::vector<td::BufferSlice>> promise)
+      : block_id_(block_id)
+      , commitment_(commitment)
+      , block_root_(std::move(block_root))
+      , block_boc_(std::move(block_boc))
+      , state_(std::move(state))
+      , promise_(std::move(promise)) {
+  }
+
+  void start_up() override {
+    td::Timer timer;
+    auto events = build();
+    log_if_slow(events, timer.elapsed());
+    promise_.set_result(std::move(events));
+    stop();
+  }
+
+ private:
+  BlockIdExt block_id_;
+  td::int32 commitment_;
+  td::Ref<vm::Cell> block_root_;
+  td::BufferSlice block_boc_;
+  td::Ref<ShardState> state_;
+  td::Promise<std::vector<td::BufferSlice>> promise_;
+
+  td::Result<std::vector<td::BufferSlice>> build() {
+    if (block_root_.is_null()) {
+      auto root = vm::std_boc_deserialize(block_boc_);
+      if (root.is_error()) {
+        return root.move_as_error_prefix("bad BoC: ");
+      }
+      block_root_ = root.move_as_ok();
+    }
+    td::Ref<vm::Cell> state_root = state_.not_null() ? state_->root_cell() : td::Ref<vm::Cell>{};
+
+    return build_account_events_try(block_id_, commitment_, block_root_, std::move(state_root));
+  }
+
+  void log_if_slow(const td::Result<std::vector<td::BufferSlice>> &events, double seconds) const {
+    if (seconds < kSlowBuildSeconds || events.is_error()) {
+      return;
+    }
+    size_t total_bytes = 0;
+    size_t largest_bytes = 0;
+    for (const auto &event : events.ok()) {
+      total_bytes += event.size();
+      largest_bytes = std::max(largest_bytes, event.size());
+    }
+    LOG(WARNING) << "Account events: block " << block_id_.to_str() << " (commitment " << commitment_ << ") took "
+                 << seconds << " s for " << events.ok().size() << " accounts, " << total_bytes
+                 << " bytes, largest event " << largest_bytes << " bytes";
+  }
+};
+
+void build_in_worker(BlockIdExt block_id, td::int32 commitment, td::Ref<vm::Cell> block_root,
+                     td::BufferSlice block_boc, td::Ref<ShardState> state,
+                     td::Promise<std::vector<td::BufferSlice>> promise) {
+  td::actor::create_actor<AccountEventBuilder>("accountevents.build", block_id, commitment, std::move(block_root),
+                                               std::move(block_boc), std::move(state), std::move(promise))
+      .release();
+}
 }  // namespace
 
 AccountEventPublisher::AccountEventPublisher(std::string fifo_path,
@@ -233,52 +304,86 @@ void AccountEventPublisher::publish_signed(BlockIdExt block_id, td::BufferSlice 
     signed_order_.pop_front();
   }
 
-  auto root = vm::std_boc_deserialize(data);
-  if (root.is_error()) {
-    LOG(ERROR) << "Account events: bad BoC of signed block " << block_id.to_str() << ": " << root.error();
+  if (signed_pending_.size() >= kMaxPendingBlocks) {
+    writer_.drop_events(1, "pending signed block queue is full, a whole block was dropped");
     return;
   }
-  auto events = build_account_events_try(block_id, kCommitmentSigned, root.move_as_ok(), {});
-  if (events.is_error()) {
-    LOG(ERROR) << "Account events: failed to decode signed block " << block_id.to_str() << ": " << events.error();
+  // Signed blocks need nothing loaded; they keep the order they arrived in, apart from the applied ones.
+  td::uint64 seq = next_signed_seq_++;
+  signed_pending_.push_back(PendingBlock{seq, block_id, {}, false, {}});
+  auto promise = [SelfId = actor_id(this), seq](td::Result<std::vector<td::BufferSlice>> result) {
+    td::actor::send_closure(SelfId, &AccountEventPublisher::got_signed_events, seq, std::move(result));
+  };
+  build_in_worker(block_id, kCommitmentSigned, {}, std::move(data), {}, std::move(promise));
+}
+
+void AccountEventPublisher::got_signed_events(td::uint64 seq, td::Result<std::vector<td::BufferSlice>> result) {
+  PendingBlock *entry = find_pending(signed_pending_, seq);
+  if (entry == nullptr) {
     return;
   }
-  // Signed events skip pending_: they need nothing loaded, and only the applied ones must keep apply order.
-  for (auto &event : events.ok()) {
-    writer_.push(event.as_slice());
+  if (result.is_error()) {
+    LOG(ERROR) << "Account events: failed to decode signed block " << entry->block_id.to_str() << ": "
+               << result.error();
+  } else {
+    entry->events = result.move_as_ok();
   }
-  write_output();
+  entry->ready = true;
+  flush(signed_pending_);
+}
+
+AccountEventPublisher::PendingBlock *AccountEventPublisher::find_pending(std::deque<PendingBlock> &queue,
+                                                                         td::uint64 seq) {
+  if (queue.empty() || seq < queue.front().seq || seq - queue.front().seq >= queue.size()) {
+    return nullptr;
+  }
+
+  return &queue[seq - queue.front().seq];
 }
 
 void AccountEventPublisher::got_block_data(td::uint64 seq, td::Result<td::Ref<BlockData>> result) {
-  if (pending_.empty() || seq < pending_.front().seq || seq - pending_.front().seq >= pending_.size()) {
+  PendingBlock *entry = find_pending(pending_, seq);
+  if (entry == nullptr) {
     return;
   }
-  PendingBlock &entry = pending_[seq - pending_.front().seq];
   if (result.is_error()) {
-    LOG(ERROR) << "Account events: failed to load data of applied block " << entry.block_id.to_str() << ": "
+    LOG(ERROR) << "Account events: failed to load data of applied block " << entry->block_id.to_str() << ": "
                << result.error();
-  } else {
-    auto events = build_account_events_try(entry.block_id, kCommitmentApplied, result.ok()->root_cell(),
-                                           entry.state->root_cell());
-    if (events.is_error()) {
-      LOG(ERROR) << "Account events: failed to decode applied block " << entry.block_id.to_str() << ": "
-                 << events.error();
-    } else {
-      entry.events = events.move_as_ok();
-    }
+    entry->state = {};
+    entry->ready = true;
+    flush(pending_);
+    return;
   }
-  entry.state = {};
-  entry.ready = true;
-  flush_pending();
+
+  // The worker holds the state until it is done; the entry keeps its place in apply order.
+  auto promise = [SelfId = actor_id(this), seq](td::Result<std::vector<td::BufferSlice>> events) {
+    td::actor::send_closure(SelfId, &AccountEventPublisher::got_applied_events, seq, std::move(events));
+  };
+  build_in_worker(entry->block_id, kCommitmentApplied, result.ok()->root_cell(), {}, std::move(entry->state),
+                  std::move(promise));
 }
 
-void AccountEventPublisher::flush_pending() {
-  while (!pending_.empty() && pending_.front().ready) {
-    for (auto &event : pending_.front().events) {
+void AccountEventPublisher::got_applied_events(td::uint64 seq, td::Result<std::vector<td::BufferSlice>> result) {
+  PendingBlock *entry = find_pending(pending_, seq);
+  if (entry == nullptr) {
+    return;
+  }
+  if (result.is_error()) {
+    LOG(ERROR) << "Account events: failed to decode applied block " << entry->block_id.to_str() << ": "
+               << result.error();
+  } else {
+    entry->events = result.move_as_ok();
+  }
+  entry->ready = true;
+  flush(pending_);
+}
+
+void AccountEventPublisher::flush(std::deque<PendingBlock> &queue) {
+  while (!queue.empty() && queue.front().ready) {
+    for (auto &event : queue.front().events) {
       writer_.push(event.as_slice());
     }
-    pending_.pop_front();
+    queue.pop_front();
   }
   write_output();
 }
