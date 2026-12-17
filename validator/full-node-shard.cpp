@@ -43,6 +43,9 @@
 #include "full-node-shard.hpp"
 #include "overlays.h"
 
+// Off by default; "set-vcategory ext_source 3" logs which node sent each external message.
+DEFINE_LOG_CATEGORY(ext_source, VERBOSITY_NAME(WARNING))
+
 namespace ton {
 
 namespace validator {
@@ -155,10 +158,11 @@ void FullNodeShardImpl::check_broadcast(PublicKeyHash src, td::BufferSlice broad
     promise.set_error(td::Status::Error("rebroadcasting external messages is disabled"));
     promise = [](td::Result<td::Unit>) {};
   }
-  process_external_message_broadcast(*message, std::move(promise));
+  process_external_message_broadcast(src, *message, std::move(promise));
 }
 
-void FullNodeShardImpl::process_external_message_broadcast(ton_api::tonNode_externalMessageBroadcast &message,
+void FullNodeShardImpl::process_external_message_broadcast(PublicKeyHash src,
+                                                           ton_api::tonNode_externalMessageBroadcast &message,
                                                            td::Promise<td::Unit> promise) {
   if (!active_) {
     return promise.set_error(td::Status::Error("cannot process broadcast: shard is not active"));
@@ -172,6 +176,8 @@ void FullNodeShardImpl::process_external_message_broadcast(ton_api::tonNode_exte
     promise.set_result(td::Unit());
     return;
   }
+  // The signed key of the node that first broadcast the message, not the neighbour that relayed it.
+  VLOG(ext_source, INFO) << "ext_source boc_sha256=" << hash.to_hex() << " source=" << src.bits256_value().to_hex();
 
   auto data = std::move(message.message_->data_);
   if (opts_.public_rebroadcast_enabled_ && !opts_.config_.ext_messages_broadcast_disabled_) {
@@ -240,7 +246,7 @@ void FullNodeShardImpl::receive_message(adnl::AdnlNodeIdShort src, td::BufferSli
 }
 
 void FullNodeShardImpl::process_broadcast(PublicKeyHash src, ton_api::tonNode_externalMessageBroadcast &query) {
-  process_external_message_broadcast(query, [](td::Result<td::Unit>) {});
+  process_external_message_broadcast(src, query, [](td::Result<td::Unit>) {});
 }
 
 void FullNodeShardImpl::process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcast &query) {
