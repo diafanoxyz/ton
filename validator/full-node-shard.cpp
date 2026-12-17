@@ -40,8 +40,11 @@
 #include "checksum.h"
 #include "full-node-queries.hpp"
 #include "full-node-serializer.hpp"
+#include "block/block-auto.h"
+#include "block/block-parse.h"
 #include "full-node-shard.hpp"
 #include "overlays.h"
+#include "vm/boc.h"
 
 // Off by default; "set-vcategory ext_source 3" logs which node sent each external message.
 DEFINE_LOG_CATEGORY(ext_source, VERBOSITY_NAME(WARNING))
@@ -51,6 +54,31 @@ namespace ton {
 namespace validator {
 
 namespace fullnode {
+
+namespace {
+
+// The cell hash and destination wallet of an external message, for the ext_source log.
+std::string describe_external_message(td::Slice data) {
+  auto r_root = vm::std_boc_deserialize(data);
+  if (r_root.is_error()) {
+    return "cell_hash=unparsed dest=unparsed";
+  }
+  auto root = r_root.move_as_ok();
+  td::Bits256 cell_hash{root->get_hash().bits()};
+
+  std::string dest = "unparsed";
+  block::gen::CommonMsgInfo::Record_ext_in_msg_info info;
+  WorkchainId workchain;
+  StdSmcAddress address;
+  if (tlb::unpack_cell_inexact(root, info) &&
+      block::tlb::t_MsgAddressInt.extract_std_address(info.dest, workchain, address)) {
+    dest = PSTRING() << workchain << ":" << address.to_hex();
+  }
+
+  return PSTRING() << "cell_hash=" << cell_hash.to_hex() << " dest=" << dest;
+}
+
+}  // namespace
 
 namespace {
 
@@ -177,7 +205,11 @@ void FullNodeShardImpl::process_external_message_broadcast(PublicKeyHash src,
     return;
   }
   // The signed key of the node that first broadcast the message, not the neighbour that relayed it.
-  VLOG(ext_source, INFO) << "ext_source boc_sha256=" << hash.to_hex() << " source=" << src.bits256_value().to_hex();
+  bool log_source = td::log_category_ext_source.get_level() >= VERBOSITY_NAME(INFO);
+  if (log_source) {
+    auto described = describe_external_message(message.message_->data_.as_slice());
+    VLOG(ext_source, INFO) << "ext_source " << described << " source=" << src.bits256_value().to_hex();
+  }
 
   auto data = std::move(message.message_->data_);
   if (opts_.public_rebroadcast_enabled_ && !opts_.config_.ext_messages_broadcast_disabled_) {
