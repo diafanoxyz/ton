@@ -416,7 +416,7 @@ class ValidatorManagerImpl : public ValidatorManager {
 
   td::actor::Task<> new_external_message_broadcast(td::BufferSlice data, int priority) override;
   // Hands a received external message to the external message FIFO, if there is one.
-  void publish_external_message(td::int64 received_at_ms, td::Ref<ExtMessage> message);
+  void publish_external_message(td::int64 received_at_ms, const td::BufferSlice &data);
   td::actor::Task<> new_external_message_query(td::BufferSlice data) override;
   td::actor::Task<> new_external_message_query_cont(td::Ref<ExtMessage> message,
                                                     td::actor::StartedTask<> wait_allow_broadcast);

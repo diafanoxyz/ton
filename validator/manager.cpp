@@ -430,6 +430,7 @@ static td::int64 now_ms() {
 
 td::actor::Task<> ValidatorManagerImpl::new_external_message_broadcast(td::BufferSlice data, int priority) {
   auto received_at_ms = now_ms();
+  publish_external_message(received_at_ms, data);
   if (!started_) {
     ++ext_message_not_ready_;
     co_return td::Status::Error(ErrorCode::notready, "node not synced");
@@ -444,7 +445,6 @@ td::actor::Task<> ValidatorManagerImpl::new_external_message_broadcast(td::Buffe
     co_return r_check_result.move_as_error();
   }
   auto check_result = r_check_result.move_as_ok();
-  publish_external_message(received_at_ms, check_result.message);
   auto allow_broadcast = co_await std::move(check_result.wait_allow_broadcast).wrap();
   if (allow_broadcast.is_error()) {
     VLOG(validator, DEBUG) << "Dropping external message broadcast (prio=" << priority
@@ -458,19 +458,19 @@ td::actor::Task<> ValidatorManagerImpl::new_external_message_broadcast(td::Buffe
 
 td::actor::Task<> ValidatorManagerImpl::new_external_message_query(td::BufferSlice data) {
   auto received_at_ms = now_ms();
+  publish_external_message(received_at_ms, data);
   auto [message, wait_allow_broadcast] =
       co_await td::actor::ask(ext_message_pool_, &ExtMessagePool::check_add_external_message, std::move(data),
                               opts_->get_ext_message_pool_options()->local_ls_message_priority,
                               /* add_to_mempool = */ is_validator() || is_collator());
-  publish_external_message(received_at_ms, message);
   new_external_message_query_cont(std::move(message), std::move(wait_allow_broadcast)).start().detach();
   co_return td::Unit{};
 }
 
-void ValidatorManagerImpl::publish_external_message(td::int64 received_at_ms, td::Ref<ExtMessage> message) {
+void ValidatorManagerImpl::publish_external_message(td::int64 received_at_ms, const td::BufferSlice &data) {
   if (!external_message_publisher_.empty()) {
     td::actor::send_closure(external_message_publisher_, &ExternalMessagePublisher::publish, received_at_ms,
-                            std::move(message));
+                            data.clone());
   }
 }
 

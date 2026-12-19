@@ -18,6 +18,7 @@
 #include "external-message-publisher.hpp"
 
 #include "auto/tl/ton_api.h"
+#include "fabric.h"
 #include "td/utils/port/signals.h"
 #include "tl-utils/tl-utils.hpp"
 
@@ -46,8 +47,20 @@ void ExternalMessagePublisher::alarm() {
   write_output();
 }
 
-void ExternalMessagePublisher::publish(td::int64 received_at_ms, td::Ref<ExtMessage> message) {
-  if (writer_.disabled() || !seen_.insert(message->hash()).second) {
+void ExternalMessagePublisher::publish(td::int64 received_at_ms, td::BufferSlice data) {
+  if (writer_.disabled()) {
+    return;
+  }
+
+  // Parse only: no account state, no VM. A message that does not parse is dropped here and by the pool.
+  block::SizeLimitsConfig::ExtMsgLimits limits;
+  auto r_message = create_ext_message(std::move(data), limits);
+  if (r_message.is_error()) {
+    return;
+  }
+  auto message = r_message.move_as_ok();
+
+  if (!seen_.insert(message->hash()).second) {
     return;
   }
   seen_order_.push_back(message->hash());

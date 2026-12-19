@@ -27,10 +27,10 @@
 
 namespace ton::validator {
 
-// Publishes each external message the node takes in to a FIFO (--external-message-fifo), before any block
-// includes it: one db.externalMessage.received per message, framed like the other event FIFOs. A message
-// that arrives again is published once. The node is never blocked: events are dropped when the queue is full
-// or there is no reader.
+// Publishes each external message the node receives to a FIFO (--external-message-fifo), before any check:
+// one db.externalMessage.received per message, framed like the other event FIFOs. A message that arrives
+// again is published once. The node is never blocked: events are dropped when the queue is full or there is
+// no reader.
 class ExternalMessagePublisher : public td::actor::Actor {
  public:
   explicit ExternalMessagePublisher(std::string fifo_path);
@@ -38,8 +38,8 @@ class ExternalMessagePublisher : public td::actor::Actor {
   void tear_down() override;
   void alarm() override;
 
-  // `received_at_ms` is when the node received the message, unix ms.
-  void publish(td::int64 received_at_ms, td::Ref<ExtMessage> message);
+  // `received_at_ms` is when the node received the message, unix ms; `data` is the message bag of cells.
+  void publish(td::int64 received_at_ms, td::BufferSlice data);
 
  private:
   FifoFrameWriter writer_;
